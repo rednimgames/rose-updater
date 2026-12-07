@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use rose_update::progress::{ProgressStage, ProgressState};
 
-use crate::{run_file_process, vc_runtime, Args, UpdateProcessResult};
+use crate::{run_file_process, Args, UpdateProcessResult};
 
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
@@ -23,8 +23,6 @@ enum Event {
     Done {
         #[serde(skip_serializing_if = "Option::is_none")]
         repaired: Option<usize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        runtime_note: Option<&'static str>,
     },
     UpdaterUpdated,
     Error {
@@ -46,7 +44,6 @@ fn stage_str(stage: ProgressStage) -> &'static str {
         ProgressStage::DownloadingUpdates => "downloading-updates",
         ProgressStage::VerifyingFiles => "verifying-files",
         ProgressStage::Play => "play",
-        ProgressStage::InstallingRuntime => "installing-runtime",
     }
 }
 
@@ -137,28 +134,14 @@ pub(crate) async fn run_headless(args: Args) -> ExitCode {
         })
     };
 
-    let result = async {
-        match run_file_process(&args, progress_state.clone(), None).await? {
-            UpdateProcessResult::ApplicationUpdated(files) => {
-                let runtime = vc_runtime::ensure_installed(
-                    files.vc_runtime_min_version,
-                    progress_state.clone(),
-                )
-                .await?;
-                // Existing consumers treat `done` as safe to launch. Keep that
-                // contract when installation needs a reboot.
-                if !runtime.ready_to_play() {
-                    anyhow::bail!(runtime.note().unwrap());
-                }
-                Ok(Outcome::Complete {
-                    repaired: files.repaired,
-                    runtime,
-                })
-            }
-            UpdateProcessResult::UpdaterUpdated => Ok(Outcome::UpdaterUpdated),
-        }
-    }
-    .await;
+    let result = run_file_process(&args, progress_state.clone(), None)
+        .await
+        .map(|result| match result {
+            UpdateProcessResult::ApplicationUpdated(files) => Outcome::Complete {
+                repaired: files.repaired,
+            },
+            UpdateProcessResult::UpdaterUpdated => Outcome::UpdaterUpdated,
+        });
 
     // abort() does not preempt a task that is already running: it cancels at the
     // next await point, and emit() is synchronous. Await the handle so the emitter
@@ -174,11 +157,8 @@ pub(crate) async fn run_headless(args: Args) -> ExitCode {
     });
 
     match result {
-        Ok(Outcome::Complete { repaired, runtime }) => {
-            emit(&Event::Done {
-                repaired,
-                runtime_note: runtime.note(),
-            });
+        Ok(Outcome::Complete { repaired }) => {
+            emit(&Event::Done { repaired });
             ExitCode::SUCCESS
         }
         Ok(Outcome::UpdaterUpdated) => {
@@ -194,10 +174,7 @@ pub(crate) async fn run_headless(args: Args) -> ExitCode {
 }
 
 enum Outcome {
-    Complete {
-        repaired: Option<usize>,
-        runtime: vc_runtime::Outcome,
-    },
+    Complete { repaired: Option<usize> },
     UpdaterUpdated,
 }
 
@@ -218,19 +195,11 @@ mod tests {
             r#"{"event":"progress","stage":"checking-files","current":3,"max":10}"#
         );
         assert_eq!(
-            serde_json::to_string(&Event::Done {
-                repaired: None,
-                runtime_note: None
-            })
-            .unwrap(),
+            serde_json::to_string(&Event::Done { repaired: None }).unwrap(),
             r#"{"event":"done"}"#
         );
         assert_eq!(
-            serde_json::to_string(&Event::Done {
-                repaired: Some(2),
-                runtime_note: None
-            })
-            .unwrap(),
+            serde_json::to_string(&Event::Done { repaired: Some(2) }).unwrap(),
             r#"{"event":"done","repaired":2}"#
         );
         assert_eq!(
@@ -254,25 +223,6 @@ mod tests {
             })
             .unwrap(),
             r#"{"event":"error","code":null,"message":"boom","details":"chain"}"#
-        );
-    }
-
-    #[test]
-    fn successful_runtime_installation_is_reported_in_done() {
-        let event = Event::Done {
-            repaired: Some(0),
-            runtime_note: vc_runtime::Outcome::Installed.note(),
-        };
-        assert_eq!(
-            serde_json::to_value(event).unwrap(),
-            serde_json::json!({
-                "event": "done", "repaired": 0,
-                "runtime_note": "Installed the Microsoft Visual C++ Redistributable."
-            })
-        );
-        assert_eq!(
-            stage_str(ProgressStage::InstallingRuntime),
-            "installing-runtime"
         );
     }
 

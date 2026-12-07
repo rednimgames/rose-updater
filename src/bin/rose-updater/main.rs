@@ -36,7 +36,7 @@ use rose_update::clone::{
 };
 use rose_update::manifest::{
     download_remote_manifest, get_or_create_local_manifest, save_local_manifest, LocalManifest,
-    LocalManifestFileEntry, RemoteManifest, RuntimeVersion,
+    LocalManifestFileEntry, RemoteManifest,
 };
 
 mod game_process;
@@ -46,7 +46,6 @@ mod news;
 pub mod progress_bar;
 #[cfg(test)]
 mod update_tests;
-pub mod vc_runtime;
 
 const LOCAL_MANIFEST_VERSION: usize = 1;
 
@@ -168,7 +167,6 @@ impl Args {
 struct FileProcessResult {
     // None for updates; Some(count) for an explicit verification.
     repaired: Option<usize>,
-    vc_runtime_min_version: Option<RuntimeVersion>,
 }
 
 #[derive(Debug)]
@@ -1186,7 +1184,6 @@ async fn verify_and_repair(
 
     Ok(FileProcessResult {
         repaired: Some(files_repaired),
-        vc_runtime_min_version: remote_manifest.vc_runtime_min_version,
     })
 }
 
@@ -1354,7 +1351,6 @@ async fn update_process(
 
     Ok(UpdateProcessResult::ApplicationUpdated(FileProcessResult {
         repaired: None,
-        vc_runtime_min_version: remote_manifest.vc_runtime_min_version,
     }))
 }
 
@@ -1380,8 +1376,7 @@ async fn run_file_process(
     }
 }
 
-/// Only file work can be cancelled. Once it completes, always await the runtime
-/// installer and report its result, even if Stop/shutdown arrives in that phase.
+/// Only file work can be cancelled. Once it completes, `finish` always runs.
 async fn run_cancellable_files<T, U, F, C, Finish, Completion>(
     files: F,
     cancel: C,
@@ -1404,22 +1399,9 @@ where
     })
 }
 
-async fn complete_gui_operation(
-    files: FileProcessResult,
-    progress: ProgressState,
-    sender: app::Sender<Message>,
-) {
-    sender.send(Message::RuntimeStarted);
-    let runtime = vc_runtime::ensure_installed(files.vc_runtime_min_version, progress)
-        .await
-        .map_err(|error| format!("{error:#}"));
-    match &runtime {
-        Ok(outcome) => info!(?outcome, "Runtime prerequisite check complete"),
-        Err(error) => error!(%error, "Runtime prerequisite check failed"),
-    }
+fn complete_gui_operation(files: FileProcessResult, sender: app::Sender<Message>) {
     sender.send(Message::OperationComplete {
         repaired: files.repaired,
-        runtime,
     });
 }
 
@@ -1433,11 +1415,7 @@ enum Message {
         details: String,
     },
     VerifyStarted,
-    RuntimeStarted,
-    OperationComplete {
-        repaired: Option<usize>,
-        runtime: Result<vc_runtime::Outcome, String>,
-    },
+    OperationComplete { repaired: Option<usize> },
     VerifyCancelled,
     VerifyFailed(String),
 }
@@ -1446,14 +1424,14 @@ fn restore_ready_state(
     launch_button: &mut launch_button::LaunchButton,
     verify_button: &mut button::Button,
     progress_state: &ProgressState,
-    runtime_ready: bool,
+    ready: bool,
 ) {
-    if runtime_ready {
+    if ready {
         launch_button.activate();
     } else {
         launch_button.deactivate();
     }
-    launch_button.change_state(if runtime_ready {
+    launch_button.change_state(if ready {
         launch_button::LaunchButtonState::Play
     } else {
         launch_button::LaunchButtonState::Update
@@ -1465,7 +1443,7 @@ fn restore_ready_state(
     verify_button.show();
     verify_button.redraw();
 
-    progress_state.set_stage(if runtime_ready {
+    progress_state.set_stage(if ready {
         ProgressStage::Play
     } else {
         ProgressStage::None
@@ -1814,7 +1792,7 @@ async fn main() -> process::ExitCode {
                     |files| async {
                         // Ignore any late Stop clicks before the UI disables the button.
                         *cancel_tx_clone.lock().await = None;
-                        complete_gui_operation(files, progress_state, app_message_sender).await;
+                        complete_gui_operation(files, app_message_sender);
                         Ok(())
                     },
                 )
@@ -1842,8 +1820,6 @@ async fn main() -> process::ExitCode {
         });
     }
 
-    // Initial install, ordinary update and --verify all finish with the same
-    // manifest-driven runtime check, including updates with no changed files.
     let startup_task = {
         let progress_state = progress_state.clone();
         let mut shutdown_rx = shutdown_rx.clone();
@@ -1854,7 +1830,7 @@ async fn main() -> process::ExitCode {
                 |result| async {
                     match result {
                         UpdateProcessResult::ApplicationUpdated(files) => {
-                            complete_gui_operation(files, progress_state, app_message_sender).await;
+                            complete_gui_operation(files, app_message_sender);
                         }
                         UpdateProcessResult::UpdaterUpdated => {
                             app_message_sender.send(Message::Shutdown);
@@ -1880,7 +1856,7 @@ async fn main() -> process::ExitCode {
     operation_tasks.borrow_mut().push(startup_task);
 
     'event_loop: while app.wait() {
-        // News images and runtime/update completions can share one FLTK wake-up.
+        // News images and update completions can share one FLTK wake-up.
         while let Some(e) = app_message_receiver.recv() {
             match e {
                 Message::News(message) => {
@@ -1921,53 +1897,22 @@ async fn main() -> process::ExitCode {
                     launch_button.deactivate();
                     launch_button.redraw();
                 }
-                Message::RuntimeStarted => {
-                    verify_button.deactivate();
-                    verify_button.set_label("Please wait");
-                    verify_button.redraw();
-                }
-                Message::OperationComplete { repaired, runtime } => {
-                    let runtime_ready = runtime
-                        .as_ref()
-                        .is_ok_and(|outcome| outcome.ready_to_play());
+                Message::OperationComplete { repaired } => {
                     restore_ready_state(
                         &mut launch_button,
                         &mut verify_button,
                         &progress_state,
-                        runtime_ready,
+                        true,
                     );
-                    let mut message = repaired.map(|count| {
-                        if count == 0 {
+                    if let Some(count) = repaired {
+                        let message = if count == 0 {
                             "All files verified successfully".to_string()
                         } else {
                             format!("Repaired {} file(s)", count)
-                        }
-                    });
-                    let failed = runtime.is_err();
-                    let note = match runtime {
-                        Ok(outcome) => outcome.note().map(str::to_owned),
-                        Err(error) => Some(error),
-                    };
-                    if let Some(note) = note {
-                        message = Some(match message {
-                            Some(message) => format!("{message}\n\n{note}"),
-                            None => note,
-                        });
-                    }
-                    if let Some(message) = message {
+                        };
                         rfd::MessageDialog::new()
-                            .set_level(if failed {
-                                rfd::MessageLevel::Error
-                            } else {
-                                rfd::MessageLevel::Info
-                            })
-                            .set_title(if failed {
-                                "Runtime Installation Failed"
-                            } else if repaired.is_some() {
-                                "Verification Complete"
-                            } else {
-                                "Runtime Installation Complete"
-                            })
+                            .set_level(rfd::MessageLevel::Info)
+                            .set_title("Verification Complete")
                             .set_description(&message)
                             .show();
                     }
@@ -1975,7 +1920,7 @@ async fn main() -> process::ExitCode {
                 Message::VerifyCancelled => {
                     info!("Verification cancelled");
                     // Repair may already have modified files. Only a successful
-                    // file pass and runtime check can make Play available again.
+                    // file pass can make Play available again.
                     restore_ready_state(
                         &mut launch_button,
                         &mut verify_button,
@@ -2198,95 +2143,28 @@ mod tests {
 }
 
 #[cfg(test)]
-mod runtime_flow_tests {
+mod operation_flow_tests {
     use super::*;
 
     #[tokio::test]
-    async fn cancellation_before_files_finish_does_not_start_runtime() {
+    async fn cancellation_before_files_finish_does_not_finish() {
         let result: Option<anyhow::Result<()>> = run_cancellable_files(
             std::future::pending::<anyhow::Result<()>>(),
             std::future::ready(()),
-            |_| async { panic!("runtime must not start after cancellation") },
+            |_| async { panic!("finish must not run after cancellation") },
         )
         .await;
         assert!(result.is_none());
     }
 
     #[tokio::test]
-    async fn cancellation_during_runtime_preserves_its_completion_result() {
-        let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
-        let (started, started_rx) = tokio::sync::oneshot::channel();
-        let (finish, finish_rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            run_cancellable_files(async { Ok(()) }, cancelled.changed(), |_| async {
-                started.send(()).unwrap();
-                finish_rx.await.unwrap();
-                Ok(vc_runtime::Outcome::RestartRequired)
-            })
-            .await
-        });
-        started_rx.await.unwrap();
-        let _ = cancel.send(true);
-        assert!(!task.is_finished(), "must still await the installer");
-        finish.send(()).unwrap();
-        assert_eq!(
-            task.await.unwrap().unwrap().unwrap(),
-            vc_runtime::Outcome::RestartRequired
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_file_verification_does_not_start_runtime() {
+    async fn failed_file_work_does_not_finish() {
         let result: Option<anyhow::Result<()>> = run_cancellable_files(
             std::future::ready(Err::<(), _>(anyhow::anyhow!("file verification failed"))),
             std::future::pending::<()>(),
-            |_| async { panic!("runtime must not run after file failure") },
+            |_| async { panic!("finish must not run after file failure") },
         )
         .await;
         assert!(result.unwrap().is_err());
-    }
-
-    #[tokio::test]
-    async fn install_no_change_update_and_verify_read_fresh_manifest_requirements() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = server.local_addr().unwrap();
-        let serving = tokio::spawn(async move {
-            for version in ["14.44", "14.50", "14.51.123"] {
-                let (mut socket, _) = server.accept().await.unwrap();
-                let mut request = [0; 4096];
-                socket.read(&mut request).await.unwrap();
-                let manifest = RemoteManifest {
-                    version: 1,
-                    vc_runtime_min_version: Some(version.parse().unwrap()),
-                    ..Default::default()
-                };
-                let body = serde_json::to_string(&manifest).unwrap();
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        let directory = tempfile::tempdir().unwrap();
-        let mut args = Args::try_parse_from([
-            "updater",
-            "--skip-updater",
-            "--url",
-            &format!("http://{address}/"),
-            "--output",
-            directory.path().to_str().unwrap(),
-        ])
-        .unwrap();
-        for (verify, version) in [(false, "14.44"), (false, "14.50"), (true, "14.51.123")] {
-            args.verify = verify;
-            let result = run_file_process(&args, ProgressState::default(), None)
-                .await
-                .unwrap();
-            let UpdateProcessResult::ApplicationUpdated(files) = result else {
-                panic!("unexpected self-update");
-            };
-            assert_eq!(files.vc_runtime_min_version, Some(version.parse().unwrap()));
-            assert_eq!(files.repaired, if verify { Some(0) } else { None });
-        }
-        serving.await.unwrap();
     }
 }
